@@ -1,10 +1,17 @@
+﻿import sys
+from pathlib import Path
+
+# Add repository root to Python import path
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
 import asyncio
 import logging
 import json
 import threading
+
 from src.chatbot_lifecycle import AsyncOperationManager
-from pathlib import Path
 from app.demo_catalogue import DEMO_CATALOGUE
 
 import streamlit as st
