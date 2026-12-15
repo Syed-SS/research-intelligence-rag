@@ -1,194 +1,511 @@
-import os
+
 import asyncio
+import logging
+import json
+import threading
+from src.chatbot_lifecycle import AsyncOperationManager
 from pathlib import Path
+from app.demo_catalogue import DEMO_CATALOGUE
 
 import streamlit as st
-from dotenv import load_dotenv
+import streamlit.components.v1 as components
+from lightrag import QueryParam
 
-from lightrag import LightRAG, QueryParam
-from lightrag.llm.openai import openai_complete_if_cache, openai_embed
-from lightrag.utils import EmbeddingFunc
+from src.rag_config import create_rag as build_rag, visitor_api_key
+from src.chatbot_helpers import (
+    extract_response,
+    prepare_reference_display,
+    clear_visitor_session,
+    safe_json_for_script,
+)
+
+# ---------------------------------------------------------
+# Logging
+# ---------------------------------------------------------
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s",
+)
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------
-# Configuration
+# Streamlit configuration
 # ---------------------------------------------------------
 
-load_dotenv(override=True)
+st.set_page_config(
+    page_title="Research Intelligence | Research Workspace",
+    page_icon="R",
+    layout="wide",
+)
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-WORKING_DIR = BASE_DIR / "rag_storage_test"
+
+st.markdown("""
+<style>
+.stApp {
+    background:
+        radial-gradient(ellipse at 15% 0%, rgba(79,70,229,.16), transparent 38%),
+        linear-gradient(145deg, #080d1b 0%, #10172a 55%, #0b1020 100%);
+    color: #edf2ff;
+}
+.block-container {
+    max-width: 1180px;
+    padding-top: 2.2rem;
+    padding-bottom: 3rem;
+}
+h1, h2, h3 {
+    color: #f4f6ff;
+    letter-spacing: -0.035em;
+}
+p, label, .stMarkdown {
+    color: #c4cce0;
+}
+div[data-testid="stMetric"] {
+    background: rgba(24, 34, 58, .72);
+    border: 1px solid rgba(148, 163, 184, .18);
+    border-radius: 14px;
+    padding: 16px 18px;
+}
+div[data-testid="stMetricValue"] {
+    color: #a5b4fc;
+}
+div[data-testid="stSelectbox"] > div,
+div[data-testid="stTextInput"] > div {
+    border-radius: 10px;
+}
+div[role="radiogroup"] {
+    background: rgba(30, 41, 70, .55);
+    border: 1px solid rgba(129, 140, 248, .2);
+    border-radius: 12px;
+    padding: 12px 16px;
+}
+.stButton > button {
+    border-radius: 10px;
+    border: 1px solid rgba(129, 140, 248, .45);
+    font-weight: 600;
+}
+div[data-testid="stAlert"] {
+    border-radius: 12px;
+}
+hr {
+    border-color: rgba(148, 163, 184, .18);
+}
+</style>
+""", unsafe_allow_html=True)
+
+QUERY_TIMEOUT_SECONDS = 180
+MAX_QUESTION_LENGTH = 2000
+MAX_LIVE_MESSAGES = 20
+
+def disconnect_visitor_key():
+    clear_visitor_session(st.session_state)
+
 
 
 # ---------------------------------------------------------
-# OpenAI LLM
+# Persistent asyncio event loop
 # ---------------------------------------------------------
 
-async def llm_model_func(
-    prompt,
-    system_prompt=None,
-    history_messages=None,
-    **kwargs,
-):
-    return await openai_complete_if_cache(
-        model="gpt-4o-mini",
-        prompt=prompt,
-        system_prompt=system_prompt,
-        history_messages=history_messages,
-        api_key=os.getenv("OPENAI_API_KEY"),
-        **kwargs,
+def _run_event_loop(loop, started_event):
+    asyncio.set_event_loop(loop)
+
+    try:
+        started_event.set()
+        loop.run_forever()
+    finally:
+        asyncio.set_event_loop(None)
+
+
+@st.cache_resource
+def get_background_loop():
+    """Create one persistent event loop for LightRAG operations."""
+
+    loop = asyncio.new_event_loop()
+    started_event = threading.Event()
+
+    thread = threading.Thread(
+        target=_run_event_loop,
+        args=(loop, started_event),
+        name="lightrag-event-loop",
+        daemon=True,
     )
 
+    thread.start()
+
+    if not started_event.wait(timeout=10):
+        raise RuntimeError(
+            "LightRAG background event loop failed to start."
+        )
+
+    if not loop.is_running():
+        raise RuntimeError(
+            "LightRAG background event loop is not running."
+        )
+
+    return loop
+
+
+@st.cache_resource
+def get_operation_manager():
+    """Create one shared lifecycle manager for LightRAG operations."""
+
+    return AsyncOperationManager(
+        loop=get_background_loop(),
+        cleanup_timeout=10,
+    )
+
+def run_async(coroutine, timeout=QUERY_TIMEOUT_SECONDS):
+    """Execute a coroutine with lifecycle and timeout protection."""
+
+    return get_operation_manager().run(
+        coroutine,
+        timeout=timeout,
+    )
 
 # ---------------------------------------------------------
-# Create LightRAG
+# LightRAG initialization
 # ---------------------------------------------------------
 
 @st.cache_resource
 def create_rag():
+    """Download, verify, and initialize the deployment knowledge base once."""
 
-    if not os.getenv("OPENAI_API_KEY"):
-        raise RuntimeError(
-            "OPENAI_API_KEY is not configured. "
-            "Please configure it in your .env file."
-        )
+    from src.deployment_storage import ensure_storage
 
-    rag = LightRAG(
-        working_dir=str(WORKING_DIR),
-        llm_model_func=llm_model_func,
-        embedding_func=EmbeddingFunc(
-            embedding_dim=1536,
-            max_token_size=8192,
-            func=lambda texts: openai_embed(
-                texts,
-                model="text-embedding-3-small",
-                api_key=os.getenv("OPENAI_API_KEY"),
-            ),
-        ),
-        llm_model_name="gpt-4o-mini",
-    )
+    storage_dir = ensure_storage()
+    rag = build_rag(working_dir=storage_dir)
 
-    asyncio.run(rag.initialize_storages())
+    run_async(rag.initialize_storages())
+
+    logger.info("LightRAG knowledge base initialized.")
 
     return rag
 
 
 # ---------------------------------------------------------
-# Query LightRAG
+# Query execution
 # ---------------------------------------------------------
 
 def ask_rag(rag, question):
+    """Return the structured LightRAG query response."""
 
-    return asyncio.run(
-        rag.aquery(
+    return run_async(
+        rag.aquery_llm(
             question,
             param=QueryParam(
                 mode="hybrid",
                 response_type="Multiple Paragraphs",
+                stream=False,
             ),
         )
     )
 
 
+
+
 # ---------------------------------------------------------
-# Streamlit UI
+# Source display
 # ---------------------------------------------------------
 
-st.set_page_config(
-    page_title="Research Intelligence RAG",
-    page_icon="🔬",
-    layout="centered",
-)
+
+def display_references(references):
+    """Display validated source metadata without exposing filesystem paths."""
+
+    prepared = prepare_reference_display(references)
+
+    if not prepared:
+        st.caption("No valid source references were returned for this response.")
+        return
+
+    with st.expander(f"Sources ({len(prepared)})"):
+        for index, (filename, reference_id) in enumerate(prepared, start=1):
+            st.text(f"{index}. {filename}")
+            st.caption(f"Reference ID: {reference_id}")
 
 
-st.title("🔬 Research Intelligence RAG")
+# ---------------------------------------------------------
+# ---------------------------------------------------------
+# Research Workspace: Free Demo / Live RAG
+# ---------------------------------------------------------
 
 st.markdown(
     """
-Ask questions about the research-paper knowledge base.
-
-**Pipeline:**  
-Research Papers → LightRAG Retrieval → Retrieved Context → OpenAI LLM → Answer
-"""
+    <div style="
+        padding: 34px 34px 28px;
+        margin: 4px 0 22px;
+        border: 1px solid rgba(129,140,248,.25);
+        border-radius: 20px;
+        background: linear-gradient(120deg, rgba(30,41,75,.92), rgba(19,27,48,.82));
+        box-shadow: 0 18px 55px rgba(0,0,0,.20);
+    ">
+        <div style="
+            color:#a5b4fc;
+            font-size:12px;
+            font-weight:700;
+            letter-spacing:2px;
+            text-transform:uppercase;
+            margin-bottom:12px;
+        ">AI-powered research workspace</div>
+        <h1 style="
+            font-size:clamp(34px,5vw,54px);
+            line-height:1.08;
+            margin:0 0 14px;
+            color:#f8faff;
+            letter-spacing:-2px;
+        ">Turn research into insight.</h1>
+        <p style="
+            max-width:680px;
+            font-size:16px;
+            line-height:1.7;
+            color:#c4cce0;
+            margin:0;
+        ">Discover valuable research insights, explore key findings, and get clear answers to your research questions.</p>
+    </div>
+    """,
+    unsafe_allow_html=True,
 )
 
+metric_cols = st.columns(3)
+for column, value, label in zip(
+    metric_cols,
+    ["10", "5", "10"],
+    ["Research papers", "Research topics", "Curated insights"],
+):
+    with column:
+        st.metric(label, value)
+
+mode = st.radio(
+    "Choose your experience",
+    ["Free Demo", "Live RAG"],
+    horizontal=True,
+    key="workspace_mode",
+)
+if mode == "Free Demo":
+    if (
+        st.session_state.get("visitor_key_enabled", False)
+        or st.session_state.get("visitor_api_key_input", "")
+    ):
+        disconnect_visitor_key()
 st.divider()
 
 
 # ---------------------------------------------------------
-# Initialize RAG
+# Free Demo: pre-generated answers, no API calls
 # ---------------------------------------------------------
 
-try:
-    rag = create_rag()
-    st.success("LightRAG knowledge base loaded.")
+if mode == "Free Demo":
 
-except Exception as e:
-    st.error(f"Unable to initialize LightRAG: {e}")
-    st.stop()
-
-
-# ---------------------------------------------------------
-# Chat history
-# ---------------------------------------------------------
-
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-
-
-for message in st.session_state.messages:
-
-    with st.chat_message(message["role"]):
-        st.markdown(message["content"])
-
-
-# ---------------------------------------------------------
-# Chat input
-# ---------------------------------------------------------
-
-question = st.chat_input(
-    "Ask a research question..."
-)
-
-
-if question:
-
-    st.session_state.messages.append(
-        {
-            "role": "user",
-            "content": question,
-        }
+    st.subheader("Explore the research library")
+    st.caption(
+        "Explore curated research questions and discover insights from "
+        "the research library. No API key required."
     )
 
-    with st.chat_message("user"):
-        st.markdown(question)
+    categories = ["All Topics"] + sorted(
+        {item["category"] for item in DEMO_CATALOGUE}
+    )
 
-    with st.chat_message("assistant"):
+    selected_category = st.selectbox(
+        "Research topic",
+        categories,
+        key="demo_category",
+    )
 
-        with st.spinner("Searching research knowledge base..."):
+    available_questions = [
+        item for item in DEMO_CATALOGUE
+        if selected_category == "All Topics"
+        or item["category"] == selected_category
+    ]
 
-            try:
+    selected_question = st.selectbox(
+        "Choose a research question",
+        available_questions,
+        format_func=lambda item: item["question"],
+        key="demo_question",
+    )
 
-                answer = ask_rag(
-                    rag,
-                    question,
-                )
+    if selected_question:
+        with st.container(border=True):
+            st.caption(
+                selected_question["category"].upper()
+                + "  |  CURATED RESEARCH INSIGHT"
+            )
+            st.subheader(selected_question["title"])
+            st.markdown(selected_question["answer"])
 
-                st.markdown(answer)
+            st.divider()
 
-                st.caption(
-                    "Retrieved using LightRAG • Generated with OpenAI GPT-4o-mini"
-                )
+            st.caption("SOURCE PAPER")
+            st.write(selected_question["paper"])
+            st.caption("Curated insight from the selected research paper.")
 
-                st.session_state.messages.append(
-                    {
-                        "role": "assistant",
-                        "content": answer,
-                    }
-                )
+        answer_json = safe_json_for_script(selected_question["answer"])
 
-            except Exception as e:
+        components.html(
+            f"""
+            <button id="copy-answer"
+                style="
+                    background:#4338ca;
+                    color:white;
+                    border:0;
+                    border-radius:8px;
+                    padding:10px 18px;
+                    font-size:14px;
+                    font-weight:600;
+                    cursor:pointer;
+                ">
+                Copy answer
+            </button>
+            <span id="copy-status"
+                style="margin-left:12px;font-size:13px;color:#16a34a;">
+            </span>
+            <script>
+                const answerText = {answer_json};
+                const button = document.getElementById("copy-answer");
+                const status = document.getElementById("copy-status");
 
-                st.error(
-                    f"Query failed: {e}"
-                )
+                button.addEventListener("click", async () => {{
+                    try {{
+                        if (navigator.clipboard && window.isSecureContext) {{
+                            await navigator.clipboard.writeText(answerText);
+                        }} else {{
+                            const area = document.createElement("textarea");
+                            area.value = answerText;
+                            document.body.appendChild(area);
+                            area.select();
+                            const copied = document.execCommand("copy");
+                            area.remove();
+                            if (!copied) throw new Error("Copy unavailable");
+                        }}
+                        status.textContent = "Copied successfully";
+                    }} catch (error) {{
+                        status.textContent = "Clipboard access unavailable";
+                    }}
+                }});
+            </script>
+            """,
+            height=55,
+        )
+
+
+# ---------------------------------------------------------
+# Live RAG: existing LightRAG workflow
+# ---------------------------------------------------------
+
+else:
+
+    st.subheader("Live Research Assistant")
+    st.caption(
+        "Ask custom questions using the existing LightRAG knowledge base. "
+        "Bring your own OpenAI API key; usage is billed to your account."
+    )
+
+    with st.form("visitor_api_key_form"):
+        visitor_key_input = st.text_input(
+            "Your OpenAI API key",
+            type="password",
+            key="visitor_api_key_input",
+            placeholder="sk-...",
+        )
+        save_visitor_key = st.form_submit_button("Connect API key")
+
+    if save_visitor_key:
+        if visitor_key_input.strip():
+            st.session_state["visitor_key_enabled"] = True
+            st.success("Key added for this session. It will be checked when you submit a question.")
+        else:
+            st.error("Enter an API key before continuing.")
+
+    if not st.session_state.get("visitor_key_enabled", False):
+        st.info("Enter your own OpenAI API key to unlock Live RAG. Free Demo needs no key.")
+        st.stop()
+
+    st.button("Disconnect API key and clear chat", on_click=disconnect_visitor_key)
+
+    try:
+        rag = create_rag()
+
+    except Exception:
+        logger.error("LightRAG initialization failed.")
+        st.error(
+            "Unable to initialize the research knowledge base. "
+            "Please verify the application configuration."
+        )
+        st.stop()
+
+    if "live_messages" not in st.session_state:
+        st.session_state.live_messages = []
+
+    for message in st.session_state.live_messages:
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
+
+            if message["role"] == "assistant":
+                display_references(message.get("references", []))
+
+    question = st.chat_input(
+        "Ask a question about the research papers...",
+        key="live_rag_input",
+    )
+
+    if question:
+        question = question.strip()
+
+        if not question:
+            st.warning("Please enter a research question.")
+
+        elif len(question) > MAX_QUESTION_LENGTH:
+            st.warning(
+                f"Please keep your question under "
+                f"{MAX_QUESTION_LENGTH} characters."
+            )
+
+        else:
+
+            with st.chat_message("user"):
+                st.markdown(question)
+
+            with st.chat_message("assistant"):
+                with st.spinner("Searching the research knowledge base..."):
+                    try:
+                        with visitor_api_key(
+                            st.session_state["visitor_api_key_input"]
+                        ):
+                            result = ask_rag(rag, question)
+                        answer, references = extract_response(result)
+
+                        st.markdown(answer)
+                        display_references(references)
+
+                        st.caption(
+                            "Retrieved using LightRAG | "
+                            "Generated with OpenAI GPT-4o-mini"
+                        )
+                        st.session_state.live_messages.append(
+                            {"role": "user", "content": question}
+                        )
+                        st.session_state.live_messages.append(
+                            {
+                                "role": "assistant",
+                                "content": answer,
+                                "references": references,
+                            }
+                        )
+                        st.session_state.live_messages = st.session_state.live_messages[
+                            -MAX_LIVE_MESSAGES:
+                        ]
+                    except TimeoutError:
+                        logger.error("Research query timed out.")
+                        st.error(
+                            "The research query took too long. "
+                            "Please try again later."
+                        )
+
+                    except Exception:
+                        logger.error("Research query execution failed.")
+                        st.error(
+                            "Unable to process this research question. "
+                            "Please try again later."
+                        )

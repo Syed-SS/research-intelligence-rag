@@ -24,6 +24,67 @@ The final evaluation covers **27 research questions across 10 research-paper dat
 
 ---
 
+## Quick Start
+
+### Requirements
+
+- Python 3.11
+- Runtime dependencies from `requirements-runtime.txt`
+
+### 1. Create a virtual environment
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+```
+
+### 2. Install runtime dependencies
+
+```powershell
+python -m pip install --upgrade pip
+python -m pip install -r requirements-runtime.txt
+```
+
+### 3. Launch the application
+
+Run from the repository root:
+
+```powershell
+python -m streamlit run app/chatbot.py
+```
+
+### Free Demo
+
+Select **Free Demo** to explore 10 curated research insights across 5 topics. No API key or initialized local knowledge base is required.
+
+### Live RAG
+
+Select **Live RAG** to ask custom questions using the existing LightRAG knowledge base.
+
+Live RAG requires:
+- An initialized local `rag_storage_test` knowledge base.
+- Your own OpenAI API key, entered in the application.
+
+OpenAI usage is billed to the account associated with your API key. You do not need to put your visitor API key in the project's `.env` file.
+
+The local `rag_storage_test` directory is excluded from Git and is not included in a fresh clone. It must be provisioned separately before Live RAG can be used.
+
+### Optional dependencies
+
+For document ingestion:
+
+```powershell
+python -m pip install -r requirements-ingestion.txt
+```
+
+For RAGAS evaluation:
+
+```powershell
+python -m pip install -r requirements-evaluation.txt
+```
+
+Evaluation scripts may make OpenAI API calls and incur usage charges. Run them only when needed.
+
 ## Key Results
 
 | Metric | Score |
@@ -354,21 +415,20 @@ text-embedding-3-small
 
 Project Structure:
 
-The repository is organized around data processing, retrieval, evaluation, and reporting.
+The repository is organized around the Streamlit application, ingestion utilities, retrieval helpers, evaluation tests, and supporting research-paper datasets.
 
+```text
 research-intelligence-rag/
-│
+├── app/
+│   └── chatbot.py
 ├── data/
 │   └── metadata/
-│       └── papers.json
-│
 ├── docs/
 │   └── images/
 │       ├── system-architecture.png
 │       ├── lightrag-retrieval.png
 │       ├── final-ragas-evaluation.png
 │       └── individual-ragas-results.png
-│
 ├── src/
 │   ├── ingestion/
 │   │   ├── download_papers.py
@@ -376,48 +436,23 @@ research-intelligence-rag/
 │   │   ├── chunk_documents.py
 │   │   ├── batch_extract.py
 │   │   └── batch_chunk.py
-│   │
-│   ├── retrieval/
-│   │   ├── lightrag_batch.py
-│   │   └── query_lightrag.py
-│   │
-│   └── evaluation/
-│
-├── RAG-001.txt
-├── RAG-002.txt
-├── ...
-├── RAG-010.txt
-│
-├── ragas_batch_rag002_010_data.json
-├── ragas_batch_rag002_010_results.json
-├── ragas_batch_rag002_010_FINAL.json
-│
-├── ragas_rag001_data.json
-├── ragas_rag001_results.json
-│
-├── faithfulness_evaluation_data.json
-├── ragas_batch_rag002_010_faithfulness_fixed.json
-│
-├── batch_questions_rag002_010.py
-├── prepare_ragas_batch_rag002_010.py
-├── prepare_ragas_rag001.py
-│
-├── run_ragas_batch_rag002_010.py
-├── run_ragas_rag001.py
-│
-├── repair_faithfulness_final.py
-├── final_results_report.py
-├── individual_results_report.py
-│
-├── inspect_context.py
-├── inspect_ragas_llm.py
-├── check_faithfulness.py
-├── check_faithfulness_context.py
-├── check_vector_paths.py
-│
+│   ├── chatbot_helpers.py
+│   ├── chatbot_lifecycle.py
+│   ├── lightrag_test.py
+│   ├── query_lightrag.py
+│   └── rag_config.py
+├── tests/
+│   ├── test_chatbot_helpers.py
+│   ├── test_chatbot_lifecycle.py
+│   └── test_reference_display.py
+├── RAG-001.txt ... RAG-010.txt
+├── requirements-runtime.txt
+├── requirements-ingestion.txt
+├── requirements-evaluation.txt
+├── .env.example
 ├── .gitignore
 └── README.md
-Additional diagnostic and helper scripts may be present in the development workspace.
+```
 
 Reproducibility:
 The evaluation workflow was designed to keep the original evaluation dataset separate from the repaired Faithfulness evaluation.
@@ -483,7 +518,7 @@ Add human evaluation alongside automated RAGAS evaluation.
 Track evaluation results across multiple system configurations.
 Analyze retrieval latency and token usage.
 Add automated experiment tracking.
-Build a user-facing research question-answering interface.
+Extend and improve the existing Streamlit research question-answering interface.
 
 
 

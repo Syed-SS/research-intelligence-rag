@@ -31,3 +31,22 @@ Thumbs.db
 .idea/
 data/processed/
 data/raw/
+# Backup files
+*.bak
+*.backup
+*.step*-backup
+*.empty-backup
+
+# Local review artifacts
+*-diff.txt
+*-review-current.txt
+ersDellDownloadsresearch-intelligence-rag*
+
+# Local evaluation outputs and logs
+ragas_batch_run.log
+
+# Deployment test environment
+.venv-deploy-test/
+
+# Local deployment archive
+rag_storage_deploy.zip
